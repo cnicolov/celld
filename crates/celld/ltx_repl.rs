@@ -3999,12 +3999,17 @@ impl LtxRepl {
         &self,
         handle: &CellHandle,
     ) -> anyhow::Result<(Option<HandoffSnapshot>, Option<HandoffCompactionPause>)> {
-        // A paged activation's local file is sparse. The snapshot page
-        // collector reads non-WAL pages from the file directly, so a handoff
-        // snapshot built here would publish hole-zeros as authoritative data.
-        // Skip it; the eviction then proves durability through the L0 chain,
-        // which is complete by construction (every write synced through WAL).
-        if handle.paged_vfs.is_some() {
+        // Do not fault a large remote chain synchronously to hand this cell
+        // off. Once background hydration has completed, however, all pages
+        // are local and the VFS-backed snapshot can safely rebase the chain.
+        // Otherwise even a tiny database with a large historical chain would
+        // page in on every takeover and could never establish a new GC base.
+        if handle.paged_vfs.is_some()
+            && handle
+                .hydration
+                .as_ref()
+                .is_none_or(|fill| !fill.complete.load(Ordering::SeqCst))
+        {
             return Ok((None, None));
         }
         let pause = HandoffCompactionPause::new(handle);
@@ -5809,6 +5814,119 @@ fn close_replica_staged(handle: &CellHandle) -> (Option<u64>, anyhow::Result<()>
 impl Drop for LtxRepl {
     fn drop(&mut self) {
         self.shutdown_local_fallback();
+    }
+}
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod paged_handoff_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hydrated_paged_cell_publishes_a_new_restore_base() {
+        crate::test_runtime::init();
+        let directory = tempfile::tempdir().unwrap();
+        let repl = LtxRepl::assemble(
+            directory.path(),
+            Arc::new(celld_ltx::object_store::memory::InMemory::new()),
+            TimestampMetadataKey::Litestream,
+            "test".into(),
+            String::new(),
+            None,
+            "auto".into(),
+            None,
+            None,
+            0,
+            production_ltx_host(),
+            None,
+            10_000,
+            LtxConfig {
+                epoch_gc_grace_ms: None,
+                hydrate_bytes_per_s: 16 << 20,
+                paged_restore: true,
+                paged_min_bytes: 0,
+                truncate_pages: DEFAULT_TRUNCATE_PAGES,
+            },
+        );
+        repl.set_paged_fleet(true);
+        let cell = "Room:paged-handoff";
+        let first = repl
+            .activate(ActivationOptions {
+                cell,
+                epoch: 1,
+                fresh: true,
+                took_over: false,
+                resume_local: false,
+                prior: None,
+            })
+            .await
+            .unwrap();
+        {
+            let connection = rusqlite::Connection::open(&first.path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE data(value TEXT); INSERT INTO data VALUES ('original');",
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            repl.evict(cell, 1, false, None).await.unwrap(),
+            EvictionRestoreArtifact::Snapshot
+        ));
+
+        let second = repl
+            .activate(ActivationOptions {
+                cell,
+                epoch: 2,
+                fresh: false,
+                took_over: true,
+                resume_local: false,
+                prior: None,
+            })
+            .await
+            .unwrap();
+        let vfs = second.vfs.as_deref().expect("paged restore");
+        {
+            let connection = rusqlite::Connection::open_with_flags_and_vfs(
+                &second.path,
+                rusqlite::OpenFlags::default(),
+                vfs,
+            )
+            .unwrap();
+            connection
+                .execute("INSERT INTO data VALUES ('after takeover')", [])
+                .unwrap();
+        }
+        let handle = repl.cells.lock().unwrap()[&(cell.to_string(), 2)].clone();
+        let hydration = handle.hydration.as_ref().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !hydration.complete.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(handle);
+        assert!(matches!(
+            repl.evict(cell, 2, false, None).await.unwrap(),
+            EvictionRestoreArtifact::Snapshot
+        ));
+
+        let chain = repl.epoch_chain(cell, 3).await.unwrap().unwrap();
+        assert_eq!(chain.spans(), vec![(2, TXID(1))]);
+        let snapshot = repl.restore_snapshot(cell).await.unwrap().unwrap();
+        let connection = rusqlite::Connection::open(snapshot.path()).unwrap();
+        let integrity: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let values = connection
+            .prepare("SELECT value FROM data ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(values, ["original", "after takeover"]);
     }
 }
 
