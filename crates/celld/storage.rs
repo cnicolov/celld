@@ -4501,6 +4501,14 @@ pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
 }
 
 pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bool) {
+    // A Workflow's internal handler commits user failures as terminal history.
+    // A rejection escaping that handler means the engine could not finish its
+    // drive (for example because SQLite ran out of disk). Losing the alarm
+    // after six such failures would strand the durable Workflow forever.
+    // Keep the same bounded exponential backoff, without exhausting its wake.
+    let workflow =
+        crate::deploy::reserved_class_of(scope).is_some_and(crate::deploy::is_workflow_class);
+    let counts_against_limit = counts_against_limit && !workflow;
     with(scope, |c| {
         let (retry, counted_retry): (i64, i64) = c
             .query_row(
@@ -4525,6 +4533,40 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
         }
     });
     publish_alarm(scope);
+}
+
+#[cfg(test)]
+mod workflow_alarm_tests {
+    use super::*;
+
+    #[test]
+    fn workflow_alarm_survives_the_ordinary_handler_retry_ceiling() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let workflow = "__Workflow.atelier-v3:instance";
+        let ordinary = "Room:instance";
+        for scope in [workflow, ordinary] {
+            open(scope, ":memory:").unwrap();
+            set_alarm(scope, 1_000).unwrap();
+            for _ in 0..8 {
+                let Some(at) = get_alarm(scope) else {
+                    break;
+                };
+                begin_alarm_handler(scope, at);
+                finish_alarm_handler(scope, false, at);
+            }
+        }
+        assert!(get_alarm(workflow).is_some());
+        assert_eq!(get_alarm(ordinary), None);
+
+        // On recovery, the workflow handler can re-arm without losing its
+        // replacement when the successful original handler is consumed.
+        let at = get_alarm(workflow).unwrap();
+        begin_alarm_handler(workflow, at);
+        set_alarm(workflow, at + 1_000).unwrap();
+        finish_alarm_handler(workflow, true, at);
+        assert_eq!(get_alarm(workflow), Some(at + 1_000));
+    }
 }
 
 #[cfg(celld_internal_tests)]
