@@ -376,6 +376,18 @@ pub fn may_reconfigure(batch_in_flight: bool, all_shipped_covered: bool) -> bool
     !batch_in_flight && all_shipped_covered
 }
 
+/// L0 transactions to capture for one cell in one cell epoch. A pipeline
+/// reset rolls submitted back to the last fleet proof, but bucket uploads
+/// continue during fallback. Retained files below that durable watermark
+/// are no more necessary to followers than files already pruned.
+pub fn fleet_capture_txids(
+    submitted: u64,
+    durable: u64,
+    position: u64,
+) -> impl Iterator<Item = u64> {
+    (submitted.max(durable)..position).map(|previous| previous + 1)
+}
+
 /// The ship loop's truncation ledger: outstanding batches oldest-first,
 /// and the covered watermark that rides the next append as the followers'
 /// `truncate_to`. Sequences restart with the epoch, so the ledger resets
