@@ -5338,10 +5338,14 @@ async fn ship_loop(
                         continue;
                     }
                     let Ok(pos) = db.pos() else { continue };
-                    let from = handle.submitted_txid.load(Ordering::SeqCst) + 1;
+                    let pending = celld_logic::log_tier::fleet_capture_txids(
+                        handle.submitted_txid.load(Ordering::SeqCst),
+                        handle.durable_txid.load(Ordering::SeqCst),
+                        pos.txid.0,
+                    );
                     let mut complete = true;
                     let read_started = asyncrt::mono_us();
-                    for txid in from..=pos.txid.0 {
+                    for txid in pending {
                         match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
                             Ok(bytes) => entries.push(ShipEntry {
                                 cell: cell.clone(),
