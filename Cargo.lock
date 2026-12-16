@@ -399,6 +399,7 @@ dependencies = [
  "pbkdf2",
  "percent-encoding",
  "pkcs8",
+ "quick-xml",
  "rand 0.8.7",
  "regex",
  "reqwest",

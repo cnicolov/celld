@@ -38,6 +38,7 @@ pub mod asyncrt {
 mod asyncrt_contract_tests {
     include!(env!("CELLD_INTERNAL_ASYNCRT_TESTS"));
 }
+mod aws;
 pub mod bucket;
 pub mod cell_cli;
 pub mod cell_dispatch;

@@ -780,6 +780,26 @@ __celld.__makeAssetsBinding = (script) => ({
     return response;
   },
 });
+// Only names cross the isolate boundary. The host checks both the Worker
+// and the requested action again before reading a token or signing a call.
+__celld.__makeAws = (roles) => Object.freeze({
+  getRole(name) {
+    const role = roles.find(([alias]) => alias === name);
+    if (!role) throw new Error("AWS role not granted");
+    return Object.freeze({
+      functions: Object.freeze(role[1]),
+      async getCallerIdentity() {
+        return JSON.parse(await __aws_call(name, "getCallerIdentity", "", ""));
+      },
+      async invoke(fn, payload = {}) {
+        const body = JSON.stringify(payload);
+        if (body === undefined) throw new TypeError("expected a JSON payload");
+        return JSON.parse(await __aws_call(name, "invoke", fn, body));
+      },
+    });
+  },
+});
+
 // An `r2_buckets` binding, served out of the fleet bucket under the
 // reserved `r2/<bucketName>/` prefix. celld runs on blob storage rather
 // than providing it, so a binding gets the store the node already holds

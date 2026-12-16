@@ -6915,6 +6915,7 @@ ops! { OP_NAMES, install_op_functions,
         "__sc_decode" => storage_ops::op_sc_decode,
         "__structured_clone" => storage_ops::op_structured_clone,
         "__op_fetch" => op_fetch,
+        "__aws_call" => op_aws_call,
         "__r2_head" => r2_ops::op_r2_head,
         "__r2_get" => r2_ops::op_r2_get,
         "__r2_put" => r2_ops::op_r2_put,
@@ -9106,6 +9107,38 @@ fn op_rpc_call(
     });
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+fn op_aws_call(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let context = event_context(scope);
+    if let Err(error) = context.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
+    let alias = args.get(0).to_rust_string_lossy(scope);
+    let action = args.get(1).to_rust_string_lossy(scope);
+    let function = args.get(2).to_rust_string_lossy(scope);
+    let payload = args.get(3).to_rust_string_lossy(scope);
+    // The isolate supplies neither its own identity nor the grant's contents.
+    let state = actor_runtime_state(scope);
+    let Some(grant) = crate::aws::for_script(&state.script_name)
+        .ok()
+        .and_then(|mut grants| grants.find(|grant| grant.name == alias))
+    else {
+        return loader_throw(scope, "AWS role not granted");
+    };
+    let gate = egress_gate_request(&context, celld_logic::Channel::Fetch);
+    let id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
+        grant
+            .call(&action, &function, payload)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    rv.set(promise_for(scope, id));
 }
 
 /// Outbound `fetch` — the op behind the harness's `fetch()`. Resolves to a JSON

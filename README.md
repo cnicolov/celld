@@ -52,6 +52,7 @@ fleet bucket. Each row links to a project that deploys as-is:
 | D1: SQL databases, batches, migrations                                                            | [`d1`](examples/d1)                                     |
 | R2: reads, writes, lists, multipart uploads                                                       | [`r2`](examples/r2)                                     |
 | Workflows: durable steps, sleeps, events, pause and restart                                       | [`workflow`](examples/workflow)                         |
+| Named AWS roles: OIDC, cross-account access, Lambda actions and private MCP tools                 | [`aws`](examples/aws)                                   |
 | Cron Triggers: one run for each occurrence across the fleet                                       | [`cron`](examples/cron)                                 |
 | Static assets: asset-only or with a Worker, `_headers`, `_redirects`                              | [`static-assets`](examples/static-assets)               |
 | Dynamic Workers: runtime-loaded code and Tail Worker observability                                | [`dynamic-worker-tails`](examples/dynamic-worker-tails) |
