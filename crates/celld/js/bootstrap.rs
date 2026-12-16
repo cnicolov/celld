@@ -686,10 +686,12 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         let roles: Vec<_> = crate::aws::for_script(script_name)?
             .map(|grant| (&grant.name, &grant.functions, grant.mcp_region.is_some()))
             .collect();
-        if !roles.is_empty() {
+        let broker = crate::aws::has_broker(script_name)?;
+        if !roles.is_empty() || broker {
             lines.push_str(&format!(
-                "if ('AWS' in e) throw new Error('duplicate AWS binding');\ne.AWS = __celld.__makeAws({});\n",
-                serde_json::to_string(&roles)?
+                "if ('AWS' in e) throw new Error('duplicate AWS binding');\ne.AWS = __celld.__makeAws({}, {});\n",
+                serde_json::to_string(&roles)?,
+                broker
             ));
         }
         lines

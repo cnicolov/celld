@@ -25,7 +25,7 @@ pub(super) fn supported(region: &str) -> bool {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Transport {
+pub(super) struct Transport {
     method: String,
     session: Option<String>,
     protocol: Option<String>,
@@ -33,7 +33,7 @@ struct Transport {
 }
 
 impl Transport {
-    fn parse(options: &str, body: &str) -> Result<Self> {
+    pub(super) fn parse(options: &str, body: &str) -> Result<Self> {
         let transport: Self = serde_json::from_str(options)?;
         match transport.method.as_str() {
             "POST" => {
@@ -94,6 +94,20 @@ impl Transport {
         *request.timeout_mut() = Some(Duration::from_secs(300));
         Ok(request)
     }
+
+    pub(super) async fn send(
+        self,
+        region: &str,
+        body: String,
+        credentials: &AwsCredential,
+    ) -> Result<reqwest::Response> {
+        let response = execute(self.sign(region, body, credentials)?).await?;
+        ensure!(
+            !response.status().is_redirection(),
+            "AWS MCP redirect refused"
+        );
+        Ok(response)
+    }
 }
 
 impl Grant {
@@ -104,12 +118,7 @@ impl Grant {
             .ok_or_else(|| anyhow!("AWS MCP not granted"))?;
         let transport = Transport::parse(options, &body)?;
         let credentials = self.credentials().await?;
-        let response = execute(transport.sign(region, body, &credentials)?).await?;
-        ensure!(
-            !response.status().is_redirection(),
-            "AWS MCP redirect refused"
-        );
-        Ok(response)
+        transport.send(region, body, &credentials).await
     }
 
     pub(crate) fn mcp_headers(response: &reqwest::Response) -> Vec<(&'static str, &str)> {

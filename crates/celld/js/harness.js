@@ -782,44 +782,78 @@ __celld.__makeAssetsBinding = (script) => ({
 });
 // Only names and capabilities cross the isolate boundary. The host checks the Worker
 // and the requested action again before reading a token or signing a call.
-__celld.__makeAws = (roles) => Object.freeze({
+const __awsMcp = (call) => Object.freeze({
+  async fetch(request) {
+    // Server-to-server only. Ignore the incoming URL and gateway credentials.
+    if (request.headers.has("origin")) return new Response(null, { status: 403 });
+    if (!["POST", "GET", "DELETE"].includes(request.method)) {
+      return new Response(null, { status: 405, headers: { Allow: "POST, GET, DELETE" } });
+    }
+    const post = request.method === "POST";
+    if (post && request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+      return new Response(null, { status: 415 });
+    }
+    const options = JSON.stringify({
+      method: request.method,
+      session: request.headers.get("mcp-session-id"),
+      protocol: request.headers.get("mcp-protocol-version"),
+      lastEventId: request.headers.get("last-event-id"),
+    });
+    const result = JSON.parse(await call("mcp", options, post ? await request.text() : ""));
+    return new Response(result.streamId === undefined ? null : new CelldHttpBodyStream(result.streamId),
+      { status: result.status, headers: result.headers });
+  },
+});
+__celld.__makeAws = (roles, broker) => Object.freeze({
   getRole(name) {
     const role = roles.find(([alias]) => alias === name);
     if (!role) throw new Error("AWS role not granted");
+    const call = (action, options, payload) => __aws_call(name, action, options, payload);
     return Object.freeze({
       functions: Object.freeze(role[1]),
-      ...(role[2] ? { mcp: Object.freeze({
-        async fetch(request) {
-          // Server-to-server only. Ignore the incoming URL and gateway credentials.
-          if (request.headers.has("origin")) return new Response(null, { status: 403 });
-          if (!["POST", "GET", "DELETE"].includes(request.method)) {
-            return new Response(null, { status: 405, headers: { Allow: "POST, GET, DELETE" } });
-          }
-          const post = request.method === "POST";
-          if (post && request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
-            return new Response(null, { status: 415 });
-          }
-          const options = JSON.stringify({
-            method: request.method,
-            session: request.headers.get("mcp-session-id"),
-            protocol: request.headers.get("mcp-protocol-version"),
-            lastEventId: request.headers.get("last-event-id"),
-          });
-          const result = JSON.parse(await __aws_call(name, "mcp", options, post ? await request.text() : ""));
-          return new Response(result.streamId === undefined ? null : new CelldHttpBodyStream(result.streamId),
-            { status: result.status, headers: result.headers });
-        },
-      }) } : {}),
+      ...(role[2] ? { mcp: __awsMcp(call) } : {}),
       async getCallerIdentity() {
-        return JSON.parse(await __aws_call(name, "getCallerIdentity", "", ""));
+        return JSON.parse(await call("getCallerIdentity", "", ""));
       },
       async invoke(fn, payload = {}) {
         const body = JSON.stringify(payload);
         if (body === undefined) throw new TypeError("expected a JSON payload");
-        return JSON.parse(await __aws_call(name, "invoke", fn, body));
+        return JSON.parse(await call("invoke", fn, body));
       },
     });
   },
+  ...(broker ? {
+    async assumeRole(options) {
+      if (options === null || typeof options !== "object" || Array.isArray(options)) {
+        throw new TypeError("assumeRole expects { roleArn, externalId, region }");
+      }
+      const keys = Object.keys(options);
+      if (keys.length !== 3 || !["roleArn", "externalId", "region"].every((key) => keys.includes(key))) {
+        throw new TypeError("assumeRole expects only roleArn, externalId and region");
+      }
+      const { roleArn, externalId, region } = options;
+      if (typeof roleArn !== "string" || typeof externalId !== "string" || typeof region !== "string") {
+        throw new TypeError("assumeRole expects string roleArn, externalId and region");
+      }
+      const meta = JSON.parse(await __aws_assume_role(roleArn, externalId, region));
+      const call = (action, opts, payload) =>
+        __aws_role_call(roleArn, externalId, region, action, opts, payload);
+      return Object.freeze({
+        functions: Object.freeze(meta.functions),
+        mcp: __awsMcp(call),
+        async getCallerIdentity() {
+          return JSON.parse(await call("getCallerIdentity", "", ""));
+        },
+        ...(meta.functions.length ? {
+          async invoke(fn, payload = {}) {
+            const body = JSON.stringify(payload);
+            if (body === undefined) throw new TypeError("expected a JSON payload");
+            return JSON.parse(await call("invoke", fn, body));
+          },
+        } : {}),
+      });
+    },
+  } : {}),
 });
 
 // An `r2_buckets` binding, served out of the fleet bucket under the

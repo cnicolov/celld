@@ -28,6 +28,10 @@ export class Check extends WorkflowEntrypoint {
         await failure(() => this.env.AWS.getRole("another-worker")),
         await failure(() => role.invoke("not-granted")),
         await failure(() => role.getCallerIdentity()),
+        await failure(() => this.env.AWS.assumeRole({
+          roleArn: "arn:aws:iam::222222222222:role/Customer",
+          externalId: "atelier-" + "b".repeat(52) + "222222222222", region: "eu-west-1",
+        })),
         JSON.stringify(role),
       ];
     });
@@ -43,7 +47,20 @@ export default {
     }
     if (url.pathname === "/capabilities") {
       return Response.json({ direct: !!customer(env).mcp,
-        agent: typeof env.AWS.getRole("my-customer-agent").mcp.fetch });
+        agent: typeof env.AWS.getRole("my-customer-agent").mcp.fetch,
+        assumeRole: typeof env.AWS.assumeRole });
+    }
+    if (url.pathname === "/aws") {
+      return Response.json({ present: typeof env.AWS,
+        api: env.AWS ? Object.keys(env.AWS) : [] });
+    }
+    if (url.pathname === "/assume") {
+      try {
+        const role = await env.AWS.assumeRole(await request.json());
+        return Response.json({ role: Object.keys(role) });
+      } catch (error) {
+        return Response.json({ error: error.message });
+      }
     }
     if (url.pathname === "/start") return Response.json({ id: (await env.CHECK.create()).id });
     if (url.pathname === "/status") return Response.json(await (await env.CHECK.get(url.searchParams.get("id"))).status());
@@ -61,20 +78,33 @@ const grant = {
   tokenFile: resolve(directory, "missing"), roleArn: "arn:aws:iam::111111111111:role/Report",
   functions: ["make-report"],
 };
-const child = spawn(binary, ["dev", directory, "--port", String(port), "--no-watch"], {
-  env: {
-    ...process.env, CELLD_MONITOR: "0", CELLD_OTEL: "0",
-    CELLD_AWS_ROLES: JSON.stringify([
-      grant, { ...grant, script: "other", name: "another-worker" },
-      { ...grant, name: "my-customer-agent", functions: [], mcpRegion: "us-east-1" },
-    ]),
-  },
-  stdio: "inherit",
-});
-const exited = once(child, "exit");
+const broker = {
+  script: config.name, region: "eu-west-1",
+  roleArn: "arn:aws:iam::111111111111:role/AtelierBroker",
+  source: "oidc", tokenFile: resolve(directory, "missing"), functions: ["make-report"],
+};
+const cleanEnv = { ...process.env, CELLD_MONITOR: "0", CELLD_OTEL: "0" };
+delete cleanEnv.CELLD_AWS_ROLES;
+delete cleanEnv.CELLD_AWS_BROKERS;
+let child = null;
+let exited = null;
+function launch(awsEnv) {
+  child = spawn(binary, ["dev", directory, "--port", String(port), "--no-watch"], {
+    env: { ...cleanEnv, ...awsEnv },
+    stdio: "inherit",
+  });
+  exited = once(child, "exit");
+  return exited;
+}
+async function stop() {
+  if (child && child.exitCode === null) child.kill("SIGTERM");
+  if (exited) await exited;
+  child = null;
+  exited = null;
+}
 async function until(read) {
   const deadline = Date.now() + 15000;
-  while (Date.now() < deadline && child.exitCode === null) {
+  while (Date.now() < deadline && child && child.exitCode === null) {
     const value = await read();
     if (value) return value;
     await delay(50);
@@ -91,13 +121,47 @@ async function mcp(method, params) {
   return JSON.parse(text);
 }
 try {
+  launch({
+    CELLD_AWS_ROLES: JSON.stringify([
+      grant, { ...grant, script: "other", name: "another-worker" },
+      { ...grant, name: "my-customer-agent", functions: [], mcpRegion: "us-east-1" },
+    ]),
+    CELLD_AWS_BROKERS: JSON.stringify([broker]),
+  });
   const response = await until(() => fetch(base).catch(() => null));
   assert.equal(response.status, 404);
   assert.equal((await mcp("initialize", { protocolVersion: "2025-06-18" })).result.protocolVersion, "2025-06-18");
   assert.deepEqual((await mcp("tools/list")).result.tools.map(t => t.name), ["aws_identity", "lambda_make-report"]);
   assert.equal((await mcp("tools/call", { name: "lambda_other" })).error.code, -32602);
   assert.equal((await mcp("tools/call", { name: "lambda_make-report" })).result.isError, true);
-  assert.deepEqual(await (await fetch(`${base}/capabilities`)).json(), { direct: false, agent: "function" });
+  assert.deepEqual(await (await fetch(`${base}/capabilities`)).json(), {
+    direct: false, agent: "function", assumeRole: "function",
+  });
+  assert.deepEqual(await (await fetch(`${base}/aws`)).json(), {
+    present: "object", api: ["getRole", "assumeRole"],
+  });
+  const assume = (options) => fetch(`${base}/assume`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(options),
+  }).then((res) => res.json());
+  const roleArn = "arn:aws:iam::222222222222:role/Customer";
+  const externalId = "atelier-" + "a".repeat(52) + "222222222222";
+  assert.match((await assume({ roleArn, externalId, region: "eu-west-1", extra: true })).error,
+    /expects only roleArn, externalId and region/);
+  assert.equal((await assume({ roleArn, externalId: "atelier-short", region: "eu-west-1" })).error,
+    "invalid AWS external ID");
+  assert.equal((await assume({ roleArn, externalId: "atelier-" + "a".repeat(64), region: "eu-west-1" })).error,
+    "invalid AWS external ID");
+  assert.equal((await assume({ roleArn, externalId: "atelier-" + "a".repeat(52) + "22222222222a", region: "eu-west-1" })).error,
+    "invalid AWS external ID");
+  assert.equal((await assume({ roleArn: "arn:aws-cn:iam::222222222222:role/Customer", externalId, region: "eu-west-1" })).error,
+    "invalid AWS role ARN");
+  assert.equal((await assume({ roleArn, externalId, region: "ap-south-1" })).error,
+    "AWS broker not granted");
+  // No token file and no host registration of the target role. The broker
+  // path fails closed before any STS request.
+  assert.equal((await assume({ roleArn, externalId, region: "eu-west-1" })).error,
+    "cannot read AWS web identity token");
   const managed = (init) => fetch(`${base}/managed`, init);
   assert.equal((await managed({ method: "PUT" })).status, 405);
   assert.equal((await managed({ headers: { Origin: "https://example.com" } })).status, 403);
@@ -115,11 +179,18 @@ try {
   });
   assert.deepEqual(status.output, [
     "AWS role not granted", "AWS action not granted", "cannot read AWS web identity token",
-    '{"functions":["make-report"]}',
+    "cannot read AWS web identity token", '{"functions":["make-report"]}',
   ]);
-  console.log("AWS role isolation, Workflow and MCP checks passed");
+  await stop();
+  // No AWS host configuration: the binding is absent by default.
+  launch({});
+  const unconfigured = await until(async () => {
+    const res = await fetch(`${base}/aws`).catch(() => null);
+    return res && res.ok ? res.json() : null;
+  });
+  assert.deepEqual(unconfigured, { present: "undefined", api: [] });
+  console.log("AWS role isolation, Workflow, MCP and dynamic broker checks passed");
 } finally {
-  if (child.exitCode === null) child.kill("SIGTERM");
-  await exited;
+  await stop();
   await rm(directory, { recursive: true, force: true });
 }

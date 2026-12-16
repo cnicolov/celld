@@ -136,6 +136,106 @@ per HTTP request. HTTP errors preserve status but omit AWS response bodies.
 The gateway must handle reconnects and session expiry. No MCP capability
 is present when `mcpRegion` is omitted.
 
+## Runtime customer roles for workspace Connections
+
+A trusted script can verify and assume a customer role passed at runtime,
+without registering each tenant or role in the host manifest. This is a
+separate opt-in per script: set `CELLD_AWS_BROKERS` to a JSON array on every
+node, or in the environment of `celld dev .`. It is absent by default and
+existing `CELLD_AWS_ROLES` grants behave unchanged.
+
+```json
+[
+  {
+    "script": "aws-reports",
+    "region": "eu-west-1",
+    "roleArn": "arn:aws:iam::111111111111:role/AtelierWorkspaceBroker",
+    "source": "imds",
+    "functions": ["make-report"]
+  },
+  {
+    "script": "aws-reports",
+    "region": "us-east-1",
+    "roleArn": "arn:aws:iam::111111111111:role/AtelierWorkspaceBroker",
+    "source": "oidc",
+    "tokenFile": "/var/run/secrets/celld/aws-token"
+  }
+]
+```
+
+Each entry is validated strictly and applies only to the named deployed
+script (never a loader). There is no wildcard, and duplicate `(script,
+region)` entries are rejected. `region` must be one of the eight supported
+managed MCP regions and is the STS, identity and managed-MCP region for roles
+assumed through that entry. `roleArn` is a dedicated broker role, not a
+customer target; `functions` is optional and defaults to empty.
+
+- **`source: "imds"`** uses EC2 instance profile credentials. celld requests
+  an IMDSv2 token with `PUT /latest/api/token`, then sends the role and
+  credential GETs with `x-aws-ec2-metadata-token` to the fixed
+  `http://169.254.169.254` endpoint only. There is no IMDSv1 fallback, no
+  proxy and no redirects. Those source credentials are used only for STS
+  `AssumeRole` on the configured broker role; they are never used as the
+  target session.
+- **`source: "oidc"`** reads the rotating projected token at the absolute
+  `tokenFile` path and calls `AssumeRoleWithWebIdentity` for the broker role.
+
+Only this script can call:
+
+```js
+const role = await env.AWS.assumeRole({
+  roleArn: "arn:aws:iam::222222222222:role/CustomerWorkspace",
+  externalId: "atelier-" + "0123456789abcdef".repeat(3) + "0123" + "222222222222",
+  region: "eu-west-1",
+});
+const { Account } = await role.getCallerIdentity();
+await role.invoke("make-report", { account: Account });
+await role.mcp.fetch(request);
+```
+
+`assumeRole` exists only when a host broker is configured for the calling
+script. Options are exactly `{ roleArn, externalId, region }`; extra keys are
+rejected. The target contains only a commercial partition IAM role ARN
+(`arn:aws:iam::<12 digits>:role/...`, not the broker role itself). `externalId`
+is `atelier-` followed by a 52-character lowercase hex workspace prefix and
+the 12-decimal-digit account ID from CloudFormation
+(`^atelier-[0-9a-f]{52}[0-9]{12}$`). `region` must match a broker entry for
+this script. No target registration is needed in host configuration. The
+returned frozen role exposes `functions`, `getCallerIdentity()`,
+`mcp.fetch(request)` with the same pinned regional endpoint and transport
+rules as `getRole`, and `invoke(name, payload)` only when the broker configures
+at least one function (calls are still checked against that allowlist).
+Credentials, tokens and signing stay on the host; JS never receives raw
+credentials.
+
+Before `assumeRole` resolves, the host first obtains a broker role session
+(through IMDSv2 or OIDC as configured) and uses **broker credentials** for all
+target calls. It fails closed unless all three checks hold:
+
+1. `AssumeRole` on the target without an `ExternalId` is denied with STS
+   `AccessDenied`.
+2. `AssumeRole` with a different present, valid Atelier `ExternalId` is denied
+   with `AccessDenied`. The probe changes only the 52-hex workspace prefix and
+   preserves the 12-digit account suffix, so a wildcard workspace condition is
+   detected while the wrong ID stays well-formed.
+3. `AssumeRole` with the exact requested `ExternalId` succeeds.
+
+Probe success, any other error code, or transport/parse failure returns an
+error and caches nothing. On the target account, trust the broker role ARN
+with a `StringEquals` condition on `sts:ExternalId` for the provider-generated
+workspace ID, and let the broker role call `sts:AssumeRole` only on intended
+customer role ARNs. Grant the target role only the Lambda and managed AWS MCP
+permissions the workspace should have; the Lambda allowlist governs only
+`role.invoke`, while managed MCP actions follow the target role's IAM policy.
+
+At the native boundary every call re-checks the calling script, broker region,
+target ARN, ExternalId format and function allowlist. Target sessions are
+cached per broker keyed by script, role ARN, ExternalId and region in a
+bounded LRU/TTL cache; a cached session is not reused for another tenant,
+script or region, and an expired session is verified again before refresh.
+There is no arbitrary endpoint, header or signing API. This feature does not
+provision IAM resources or create public routes.
+
 ## Offline checks
 
 From the repository root:
@@ -146,5 +246,9 @@ cargo build --locked -p celld
 node tests/aws/run.mjs
 ```
 
-Rust tests use STS fixtures. The integration test runs the real local
-runtime with a missing token to exercise denial without contacting AWS.
+Rust tests use STS and IMDSv2 fixtures, including missing and wrong-present
+ExternalId denials (the wrong probe changes only the 52-hex workspace prefix
+and preserves the 12-digit account suffix), tenant scoping and bounded-cache
+eviction. The integration test runs the real local runtime with missing token
+files to exercise denial, off-by-default behavior and the Workflow binding
+without contacting AWS.

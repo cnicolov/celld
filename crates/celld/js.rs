@@ -6916,6 +6916,8 @@ ops! { OP_NAMES, install_op_functions,
         "__structured_clone" => storage_ops::op_structured_clone,
         "__op_fetch" => op_fetch,
         "__aws_call" => op_aws_call,
+        "__aws_assume_role" => op_aws_assume_role,
+        "__aws_role_call" => op_aws_role_call,
         "__r2_head" => r2_ops::op_r2_head,
         "__r2_get" => r2_ops::op_r2_get,
         "__r2_put" => r2_ops::op_r2_put,
@@ -9154,6 +9156,86 @@ fn op_aws_call(
         }
         grant
             .call(&action, &options, payload)
+            .await
+            .map_err(|e| e.to_string())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+fn op_aws_assume_role(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let context = event_context(scope);
+    if let Err(error) = context.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
+    let role_arn = args.get(0).to_rust_string_lossy(scope);
+    let external_id = args.get(1).to_rust_string_lossy(scope);
+    let region = args.get(2).to_rust_string_lossy(scope);
+    let script = actor_runtime_state(scope).script_name.clone();
+    let gate = egress_gate_request(&context, celld_logic::Channel::Fetch);
+    let id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
+        let broker = crate::aws::broker_for(&script, &region).map_err(|e| e.to_string())?;
+        broker
+            .assume_role(&script, &role_arn, &external_id, &region)
+            .await
+            .map_err(|e| e.to_string())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+fn op_aws_role_call(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let context = event_context(scope);
+    if let Err(error) = context.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
+    let role_arn = args.get(0).to_rust_string_lossy(scope);
+    let external_id = args.get(1).to_rust_string_lossy(scope);
+    let region = args.get(2).to_rust_string_lossy(scope);
+    let action = args.get(3).to_rust_string_lossy(scope);
+    let options = args.get(4).to_rust_string_lossy(scope);
+    let payload = args.get(5).to_rust_string_lossy(scope);
+    let script = actor_runtime_state(scope).script_name.clone();
+    let gate = egress_gate_request(&context, celld_logic::Channel::Fetch);
+    let streams = http_stream_service();
+    let id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
+        let broker = crate::aws::broker_for(&script, &region).map_err(|e| e.to_string())?;
+        if action == "mcp" {
+            let response = broker
+                .mcp(&script, &role_arn, &external_id, &region, &options, payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut head = serde_json::json!({
+                "status": response.status().as_u16(),
+                "headers": crate::aws::Grant::mcp_headers(&response),
+            });
+            // AWS authentication errors may echo signed request details.
+            if response.status().is_success() && !matches!(response.status().as_u16(), 204 | 205) {
+                let stream = streams
+                    .register_source(HttpStreamSource::Response(response))
+                    .ok_or_else(|| HTTP_STREAM_REGISTRATION_CLOSED.to_string())?;
+                head["streamId"] = stream.into();
+            }
+            return Ok::<String, String>(head.to_string());
+        }
+        broker
+            .call(
+                &script,
+                &role_arn,
+                &external_id,
+                &region,
+                &action,
+                &options,
+                payload,
+            )
             .await
             .map_err(|e| e.to_string())
     });
