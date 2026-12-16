@@ -683,6 +683,17 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         for name in &config.loader_bindings {
             lines.push_str(&format!("e[{:?}] = __celld.__makeLoader();\n", name));
         }
+        let roles: Vec<_> = crate::aws::for_script(script_name)?
+            .map(|grant| (&grant.name, &grant.functions, grant.mcp_region.is_some()))
+            .collect();
+        let broker = crate::aws::broker_capabilities(script_name)?;
+        if !roles.is_empty() || !broker.is_empty() {
+            lines.push_str(&format!(
+                "if ('AWS' in e) throw new Error('duplicate AWS binding');\ne.AWS = __celld.__makeAws({}, {});\n",
+                serde_json::to_string(&roles)?,
+                serde_json::to_string(&broker)?
+            ));
+        }
         lines
     };
     run_internal_snippet(scope, &src).ok_or_else(|| anyhow!("env install failed"))?;

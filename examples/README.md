@@ -22,6 +22,7 @@ supports, one service or API at a time:
 - `alarm/` — a Durable Object alarm handler
 - `cron/` — a cron trigger that logs each tick
 - `workflow/` — a Workflow that builds a report in one durable step
+- [`aws/`](aws/README.md) — OIDC-backed AWS roles, Workflow actions and private MCP tools
 - `rpc/` — Durable Object method calls through JS RPC
 - `dynamic-worker-tails/` — a runtime-loaded Worker with a Tail Worker
 - `facets/` — a Durable Object facet over a class the Worker Loader starts

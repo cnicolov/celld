@@ -66,6 +66,7 @@ pkcs8.workspace = true
 crc.workspace = true
 dsa.workspace = true
 x25519-dalek.workspace = true
+quick-xml.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls", "stream", "json"] }

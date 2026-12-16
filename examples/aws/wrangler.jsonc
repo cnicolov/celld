@@ -1,0 +1,9 @@
+{
+  "name": "aws-reports",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-08-18",
+  "workflows": [
+    { "binding": "REPORTS", "name": "aws-reports", "class_name": "Report" }
+  ]
+}

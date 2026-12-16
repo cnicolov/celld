@@ -119,6 +119,7 @@ crc = "3"
 crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 percent-encoding = "2"
 proptest = "1"
+quick-xml = { version = "0.38", features = ["serialize"] }
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false }
