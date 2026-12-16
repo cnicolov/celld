@@ -684,7 +684,7 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
             lines.push_str(&format!("e[{:?}] = __celld.__makeLoader();\n", name));
         }
         let roles: Vec<_> = crate::aws::for_script(script_name)?
-            .map(|grant| (&grant.name, &grant.functions))
+            .map(|grant| (&grant.name, &grant.functions, grant.mcp_region.is_some()))
             .collect();
         if !roles.is_empty() {
             lines.push_str(&format!(

@@ -9120,7 +9120,7 @@ fn op_aws_call(
     }
     let alias = args.get(0).to_rust_string_lossy(scope);
     let action = args.get(1).to_rust_string_lossy(scope);
-    let function = args.get(2).to_rust_string_lossy(scope);
+    let options = args.get(2).to_rust_string_lossy(scope);
     let payload = args.get(3).to_rust_string_lossy(scope);
     // The isolate supplies neither its own identity nor the grant's contents.
     let state = actor_runtime_state(scope);
@@ -9131,12 +9131,31 @@ fn op_aws_call(
         return loader_throw(scope, "AWS role not granted");
     };
     let gate = egress_gate_request(&context, celld_logic::Channel::Fetch);
+    let streams = http_stream_service();
     let id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
+        if action == "mcp" {
+            let response = grant
+                .mcp(&options, payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut head = serde_json::json!({
+                "status": response.status().as_u16(),
+                "headers": crate::aws::Grant::mcp_headers(&response),
+            });
+            // AWS authentication errors may echo signed request details.
+            if response.status().is_success() && !matches!(response.status().as_u16(), 204 | 205) {
+                let stream = streams
+                    .register_source(HttpStreamSource::Response(response))
+                    .ok_or_else(|| HTTP_STREAM_REGISTRATION_CLOSED.to_string())?;
+                head["streamId"] = stream.into();
+            }
+            return Ok(head.to_string());
+        }
         grant
-            .call(&action, &function, payload)
+            .call(&action, &options, payload)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|e| e.to_string())
     });
     rv.set(promise_for(scope, id));
 }

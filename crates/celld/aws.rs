@@ -14,6 +14,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+mod mcp;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Broker {
@@ -30,6 +32,7 @@ pub(crate) struct Grant {
     role_arn: String,
     token_file: PathBuf,
     via: Option<Broker>,
+    pub mcp_region: Option<String>,
     #[serde(default)]
     pub functions: Vec<String>,
     #[serde(skip)]
@@ -78,6 +81,12 @@ fn parse(value: &str) -> Result<Vec<Grant>> {
                 && grant.token_file.is_absolute(),
             "expected commercial AWS region and absolute tokenFile"
         );
+        if let Some(region) = &grant.mcp_region {
+            ensure!(
+                mcp::supported(region),
+                "unsupported AWS MCP endpoint region"
+            );
+        }
         let mut functions = HashSet::new();
         ensure!(
             grant
@@ -114,26 +123,38 @@ fn post(
 ) -> Result<reqwest::Request> {
     let url = format!("https://{service}.{region}.amazonaws.com{path}");
     let body = Bytes::from(body);
-    let mut request: HttpRequest = hyper::Request::post(&url)
-        .header(
-            "content-type",
-            if service == "sts" {
-                "application/x-www-form-urlencoded"
-            } else {
-                "application/json"
-            },
-        )
-        .body(body.clone().into())?;
+    let request = hyper::Request::post(&url).header(
+        "content-type",
+        if service == "sts" {
+            "application/x-www-form-urlencoded"
+        } else {
+            "application/json"
+        },
+    );
+    signed_request(request, body, service, region, credentials)
+}
+
+fn signed_request(
+    builder: hyper::http::request::Builder,
+    body: Bytes,
+    service: &str,
+    region: &str,
+    credentials: Option<&AwsCredential>,
+) -> Result<reqwest::Request> {
+    let mut request: HttpRequest = builder.body(body.clone().into())?;
     if let Some(credentials) = credentials {
         AwsAuthorizer::new(credentials, service, region).authorize(&mut request, None);
     }
-    let mut outbound = reqwest::Request::new(reqwest::Method::POST, url.parse()?);
-    *outbound.headers_mut() = request.into_parts().0.headers;
-    *outbound.body_mut() = Some(body.into());
+    let (parts, _) = request.into_parts();
+    let mut outbound = reqwest::Request::new(parts.method, parts.uri.to_string().parse()?);
+    *outbound.headers_mut() = parts.headers;
+    if !body.is_empty() {
+        *outbound.body_mut() = Some(body.into());
+    }
     Ok(outbound)
 }
 
-async fn send(request: reqwest::Request) -> Result<Vec<u8>> {
+async fn execute(request: reqwest::Request) -> Result<reqwest::Response> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if CLIENT.get().is_none() {
         let client = reqwest::Client::builder()
@@ -142,12 +163,16 @@ async fn send(request: reqwest::Request) -> Result<Vec<u8>> {
             .build()?;
         let _ = CLIENT.set(client);
     }
-    let mut response = CLIENT
+    CLIENT
         .get()
         .unwrap()
         .execute(request)
         .await
-        .map_err(|_| anyhow!("AWS request failed"))?;
+        .map_err(|_| anyhow!("AWS request failed"))
+}
+
+async fn send(request: reqwest::Request) -> Result<Vec<u8>> {
+    let mut response = execute(request).await?;
     // Error bodies can echo request parameters. Never pass them to the isolate.
     ensure!(
         response.status().is_success(),
@@ -371,6 +396,7 @@ mod tests {
             ("region", json!("us-east-1.example.com/")),
             ("functions", json!(["../other"])),
             ("endpoint", json!("https://example.com")),
+            ("mcpRegion", json!("eu-west-1.example.com/")),
         ] {
             let mut grant = customer();
             grant[field] = bad;

@@ -62,8 +62,8 @@ file readable by celld; the issuer (for example Kubernetes) supplies it.
 
 In either case grant the **target** role `lambda:InvokeFunction` only on
 the intended function ARNs. `functions` further restricts invocation to
-unqualified names in the configured region and account; omitting it allows
-only `GetCallerIdentity`. This binding supports commercial AWS regions,
+unqualified names in the configured region and account. Without `functions`
+or `mcpRegion` only `GetCallerIdentity` is available. This binding supports commercial AWS regions,
 synchronous JSON Lambda invocations, 6 MiB payloads and a 30-second HTTP
 timeout per request. Lambda code runs with its own execution role; validate
 its input and limit its permissions.
@@ -89,12 +89,59 @@ the Workflow with `await env.CUSTOMER.startReport()`. The gateway owns access
 control. The example rejects browser Origin headers. Keep the alias fixed
 by the authorized route, never supplied by a tool argument.
 
+## AWS's managed MCP server
+
+To expose the [official AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.html)
+to an authorized agent, set `mcpRegion` on a grant. For example, add this
+entry to the array above, using the same customer external ID:
+
+```json
+{
+  "script": "aws-reports",
+  "name": "my-customer-agent",
+  "region": "eu-west-1",
+  "mcpRegion": "eu-west-1",
+  "tokenFile": "/var/run/secrets/celld/aws-token",
+  "roleArn": "arn:aws:iam::222222222222:role/CustomerAgent",
+  "via": {
+    "roleArn": "arn:aws:iam::111111111111:role/ReportBroker",
+    "externalId": "replace-with-a-unique-provider-generated-id"
+  }
+}
+```
+
+```js
+// After gateway authentication and authorization for this customer:
+return env.AWS.getRole("my-customer-agent").mcp.fetch(request);
+```
+
+The same code works for direct OIDC. You can enable `mcpRegion` on an
+existing role to reuse its session. **Managed tools use the target role's
+IAM permissions, independently of `functions`.** Prefer a separate,
+least-privilege agent role. The Lambda allowlist only governs direct
+`role.invoke` calls. Restrict services, regions and resources in IAM.
+
+The `ManagedAws` example entrypoint can be bound by the gateway instead of
+`CustomerTools`. Authorize that route separately. Maintain the same customer
+and role for each MCP session. Server-to-server POST, GET and DELETE go only
+to `https://aws-mcp.<mcpRegion>.api.aws/mcp`. celld signs for `aws-mcp` in
+that endpoint region, not necessarily the region of the resources. Supported
+endpoints: `us-east-1`, `us-west-2`, `eu-central-1`, `eu-west-1`, `eu-west-2`,
+`ap-southeast-1`, `ap-southeast-2`, `ap-northeast-1`.
+
+Request URLs, cookies and gateway authorization are discarded. Protocol
+version, session ID and GET resumption ID are forwarded. JSON POSTs are
+limited to 6 MiB; JSON and SSE responses stream for up to five minutes
+per HTTP request. HTTP errors preserve status but omit AWS response bodies.
+The gateway must handle reconnects and session expiry. No MCP capability
+is present when `mcpRegion` is omitted.
+
 ## Offline checks
 
 From the repository root:
 
 ```sh
-cargo test --locked -p celld --lib aws::tests
+cargo test --locked -p celld --lib aws::
 cargo build --locked -p celld
 node tests/aws/run.mjs
 ```

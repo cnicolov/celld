@@ -76,6 +76,16 @@ export class CustomerTools extends WorkerEntrypoint {
   }
 }
 
+// Separate gateway route and grant: this is the AWS-managed catalog.
+// The target IAM role determines which operations the agent may perform.
+export class ManagedAws extends WorkerEntrypoint {
+  async fetch(request) {
+    const role = this.env.AWS.getRole("my-customer-agent");
+    if (!role.mcp) return new Response(null, { status: 403 });
+    return role.mcp.fetch(request);
+  }
+}
+
 export default {
   fetch() { return new Response("Not found", { status: 404 }); },
 };

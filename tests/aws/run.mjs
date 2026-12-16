@@ -37,6 +37,14 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/mcp") return ctx.exports.CustomerTools.fetch(request);
+    if (url.pathname === "/managed") {
+      try { return await ctx.exports.ManagedAws.fetch(request); }
+      catch (error) { return Response.json({ error: error.message }, { status: 502 }); }
+    }
+    if (url.pathname === "/capabilities") {
+      return Response.json({ direct: !!customer(env).mcp,
+        agent: typeof env.AWS.getRole("my-customer-agent").mcp.fetch });
+    }
     if (url.pathname === "/start") return Response.json({ id: (await env.CHECK.create()).id });
     if (url.pathname === "/status") return Response.json(await (await env.CHECK.get(url.searchParams.get("id"))).status());
     return publicHandler.fetch(request);
@@ -56,7 +64,10 @@ const grant = {
 const child = spawn(binary, ["dev", directory, "--port", String(port), "--no-watch"], {
   env: {
     ...process.env, CELLD_MONITOR: "0", CELLD_OTEL: "0",
-    CELLD_AWS_ROLES: JSON.stringify([grant, { ...grant, script: "other", name: "another-worker" }]),
+    CELLD_AWS_ROLES: JSON.stringify([
+      grant, { ...grant, script: "other", name: "another-worker" },
+      { ...grant, name: "my-customer-agent", functions: [], mcpRegion: "us-east-1" },
+    ]),
   },
   stdio: "inherit",
 });
@@ -86,6 +97,17 @@ try {
   assert.deepEqual((await mcp("tools/list")).result.tools.map(t => t.name), ["aws_identity", "lambda_make-report"]);
   assert.equal((await mcp("tools/call", { name: "lambda_other" })).error.code, -32602);
   assert.equal((await mcp("tools/call", { name: "lambda_make-report" })).result.isError, true);
+  assert.deepEqual(await (await fetch(`${base}/capabilities`)).json(), { direct: false, agent: "function" });
+  const managed = (init) => fetch(`${base}/managed`, init);
+  assert.equal((await managed({ method: "PUT" })).status, 405);
+  assert.equal((await managed({ headers: { Origin: "https://example.com" } })).status, 403);
+  assert.equal((await managed({ method: "POST", body: "{}" })).status, 415);
+  const discovery = await managed({
+    method: "POST", headers: { "content-type": "application/json", "mcp-protocol-version": "2025-06-18" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+  });
+  assert.equal(discovery.status, 502);
+  assert.match((await discovery.json()).error, /cannot read AWS web identity token/);
   const { id } = await (await fetch(`${base}/start`)).json();
   const status = await until(async () => {
     const state = await (await fetch(`${base}/status?id=${id}`)).json();

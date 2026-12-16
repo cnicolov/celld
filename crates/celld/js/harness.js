@@ -780,7 +780,7 @@ __celld.__makeAssetsBinding = (script) => ({
     return response;
   },
 });
-// Only names cross the isolate boundary. The host checks both the Worker
+// Only names and capabilities cross the isolate boundary. The host checks the Worker
 // and the requested action again before reading a token or signing a call.
 __celld.__makeAws = (roles) => Object.freeze({
   getRole(name) {
@@ -788,6 +788,28 @@ __celld.__makeAws = (roles) => Object.freeze({
     if (!role) throw new Error("AWS role not granted");
     return Object.freeze({
       functions: Object.freeze(role[1]),
+      ...(role[2] ? { mcp: Object.freeze({
+        async fetch(request) {
+          // Server-to-server only. Ignore the incoming URL and gateway credentials.
+          if (request.headers.has("origin")) return new Response(null, { status: 403 });
+          if (!["POST", "GET", "DELETE"].includes(request.method)) {
+            return new Response(null, { status: 405, headers: { Allow: "POST, GET, DELETE" } });
+          }
+          const post = request.method === "POST";
+          if (post && request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+            return new Response(null, { status: 415 });
+          }
+          const options = JSON.stringify({
+            method: request.method,
+            session: request.headers.get("mcp-session-id"),
+            protocol: request.headers.get("mcp-protocol-version"),
+            lastEventId: request.headers.get("last-event-id"),
+          });
+          const result = JSON.parse(await __aws_call(name, "mcp", options, post ? await request.text() : ""));
+          return new Response(result.streamId === undefined ? null : new CelldHttpBodyStream(result.streamId),
+            { status: result.status, headers: result.headers });
+        },
+      }) } : {}),
       async getCallerIdentity() {
         return JSON.parse(await __aws_call(name, "getCallerIdentity", "", ""));
       },
