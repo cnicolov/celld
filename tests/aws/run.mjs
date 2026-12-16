@@ -51,8 +51,24 @@ export default {
         assumeRole: typeof env.AWS.assumeRole });
     }
     if (url.pathname === "/aws") {
-      return Response.json({ present: typeof env.AWS,
-        api: env.AWS ? Object.keys(env.AWS) : [] });
+      const aws = env.AWS;
+      let mutation = "none";
+      if (aws?.brokers) {
+        try { aws.brokers.push({ region: "x", roleArn: "y" }); mutation = "allowed"; }
+        catch { mutation = "threw"; }
+      }
+      return Response.json({
+        present: typeof aws,
+        api: aws ? Object.keys(aws) : [],
+        hasBrokers: aws ? "brokers" in aws : false,
+        assumeRole: aws ? typeof aws.assumeRole : "undefined",
+        brokers: aws?.brokers ?? null,
+        frozen: aws ? Object.isFrozen(aws) : false,
+        brokersFrozen: aws?.brokers ? Object.isFrozen(aws.brokers) : false,
+        entriesFrozen: aws?.brokers?.length ? aws.brokers.every(Object.isFrozen) : false,
+        brokerKeys: aws?.brokers?.length ? Object.keys(aws.brokers[0]) : [],
+        mutation,
+      });
     }
     if (url.pathname === "/assume") {
       try {
@@ -126,7 +142,11 @@ try {
       grant, { ...grant, script: "other", name: "another-worker" },
       { ...grant, name: "my-customer-agent", functions: [], mcpRegion: "us-east-1" },
     ]),
-    CELLD_AWS_BROKERS: JSON.stringify([broker]),
+    CELLD_AWS_BROKERS: JSON.stringify([
+      broker,
+      { script: "other", region: "us-east-1",
+        roleArn: "arn:aws:iam::111111111111:role/OtherBroker", source: "imds" },
+    ]),
   });
   const response = await until(() => fetch(base).catch(() => null));
   assert.equal(response.status, 404);
@@ -138,7 +158,16 @@ try {
     direct: false, agent: "function", assumeRole: "function",
   });
   assert.deepEqual(await (await fetch(`${base}/aws`)).json(), {
-    present: "object", api: ["getRole", "assumeRole"],
+    present: "object",
+    api: ["getRole", "brokers", "assumeRole"],
+    hasBrokers: true,
+    assumeRole: "function",
+    brokers: [{ region: "eu-west-1", roleArn: "arn:aws:iam::111111111111:role/AtelierBroker" }],
+    frozen: true,
+    brokersFrozen: true,
+    entriesFrozen: true,
+    brokerKeys: ["region", "roleArn"],
+    mutation: "threw",
   });
   const assume = (options) => fetch(`${base}/assume`, {
     method: "POST", headers: { "content-type": "application/json" },
@@ -188,8 +217,24 @@ try {
     const res = await fetch(`${base}/aws`).catch(() => null);
     return res && res.ok ? res.json() : null;
   });
-  assert.deepEqual(unconfigured, { present: "undefined", api: [] });
-  console.log("AWS role isolation, Workflow, MCP and dynamic broker checks passed");
+  assert.deepEqual(unconfigured, {
+    present: "undefined", api: [], hasBrokers: false, assumeRole: "undefined",
+    brokers: null, frozen: false, brokersFrozen: false, entriesFrozen: false,
+    brokerKeys: [], mutation: "none",
+  });
+  await stop();
+  // Static grants only: getRole exists, but no broker metadata or assumeRole.
+  launch({ CELLD_AWS_ROLES: JSON.stringify([grant]) });
+  const grantsOnly = await until(async () => {
+    const res = await fetch(`${base}/aws`).catch(() => null);
+    return res && res.ok ? res.json() : null;
+  });
+  assert.deepEqual(grantsOnly, {
+    present: "object", api: ["getRole"], hasBrokers: false, assumeRole: "undefined",
+    brokers: null, frozen: true, brokersFrozen: false, entriesFrozen: false,
+    brokerKeys: [], mutation: "none",
+  });
+  console.log("AWS role isolation, Workflow, MCP, broker metadata and dynamic broker checks passed");
 } finally {
   await stop();
   await rm(directory, { recursive: true, force: true });

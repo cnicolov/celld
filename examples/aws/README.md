@@ -199,14 +199,24 @@ rejected. The target contains only a commercial partition IAM role ARN
 (`arn:aws:iam::<12 digits>:role/...`, not the broker role itself). `externalId`
 is `atelier-` followed by a 52-character lowercase hex workspace prefix and
 the 12-decimal-digit account ID from CloudFormation
-(`^atelier-[0-9a-f]{52}[0-9]{12}$`). `region` must match a broker entry for
-this script. No target registration is needed in host configuration. The
-returned frozen role exposes `functions`, `getCallerIdentity()`,
-`mcp.fetch(request)` with the same pinned regional endpoint and transport
-rules as `getRole`, and `invoke(name, payload)` only when the broker configures
-at least one function (calls are still checked against that allowlist).
-Credentials, tokens and signing stay on the host; JS never receives raw
-credentials.
+(`^atelier-[0-9a-f]{52}[0-9]{12}$`). Its 12-digit account suffix must equal the
+target role ARN's AWS account ID; a mismatch is rejected natively before any
+network request. `region` must match a broker entry for this script. No target
+registration is needed in host configuration. The returned frozen role
+exposes `functions`, `getCallerIdentity()`, `mcp.fetch(request)` with the same
+pinned regional endpoint and transport rules as `getRole`, and
+`invoke(name, payload)` only when the broker configures at least one function
+(calls are still checked against that allowlist). Credentials, tokens and
+signing stay on the host; JS never receives raw credentials.
+
+When `assumeRole` is available, `env.AWS.brokers` is a frozen readonly array of
+frozen `{ region, roleArn }` entries advertising only the brokers configured
+for that exact script, so a Workspace can fail closed when no configured broker
+matches a region and show only enabled regions. The metadata contains no
+tokens, files, credentials or allowlists, and it does not change native
+authorization. `brokers` and `assumeRole` are absent for scripts with only
+static grants, and `env.AWS` is absent when neither grants nor brokers are
+configured.
 
 Before `assumeRole` resolves, the host first obtains a broker role session
 (through IMDSv2 or OIDC as configured) and uses **broker credentials** for all
@@ -248,7 +258,8 @@ node tests/aws/run.mjs
 
 Rust tests use STS and IMDSv2 fixtures, including missing and wrong-present
 ExternalId denials (the wrong probe changes only the 52-hex workspace prefix
-and preserves the 12-digit account suffix), tenant scoping and bounded-cache
-eviction. The integration test runs the real local runtime with missing token
-files to exercise denial, off-by-default behavior and the Workflow binding
-without contacting AWS.
+and preserves the 12-digit account suffix), target-account suffix binding with
+no egress, tenant scoping and bounded-cache eviction. The integration test runs
+the real local runtime with missing token files to exercise denial,
+off-by-default and grant-only behavior, script-isolated frozen broker metadata
+and the Workflow binding without contacting AWS.

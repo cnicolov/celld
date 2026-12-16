@@ -804,7 +804,12 @@ const __awsMcp = (call) => Object.freeze({
       { status: result.status, headers: result.headers });
   },
 });
-__celld.__makeAws = (roles, broker) => Object.freeze({
+__celld.__makeAws = (roles, brokers) => {
+  const hasBroker = Array.isArray(brokers) && brokers.length > 0;
+  const brokerList = hasBroker
+    ? Object.freeze(brokers.map(([region, roleArn]) => Object.freeze({ region, roleArn })))
+    : null;
+  return Object.freeze({
   getRole(name) {
     const role = roles.find(([alias]) => alias === name);
     if (!role) throw new Error("AWS role not granted");
@@ -822,7 +827,8 @@ __celld.__makeAws = (roles, broker) => Object.freeze({
       },
     });
   },
-  ...(broker ? {
+  ...(hasBroker ? {
+    brokers: brokerList,
     async assumeRole(options) {
       if (options === null || typeof options !== "object" || Array.isArray(options)) {
         throw new TypeError("assumeRole expects { roleArn, externalId, region }");
@@ -854,7 +860,8 @@ __celld.__makeAws = (roles, broker) => Object.freeze({
       });
     },
   } : {}),
-});
+  });
+};
 
 // An `r2_buckets` binding, served out of the fleet bucket under the
 // reserved `r2/<bucketName>/` prefix. celld runs on blob storage rather

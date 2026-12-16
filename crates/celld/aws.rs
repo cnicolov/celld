@@ -132,8 +132,12 @@ pub(crate) fn brokers() -> Result<&'static [Broker]> {
         .map_err(|error| anyhow!("{error}"))
 }
 
-pub(crate) fn has_broker(script: &str) -> Result<bool> {
-    Ok(brokers()?.iter().any(|broker| broker.script == script))
+pub(crate) fn broker_capabilities(script: &str) -> Result<Vec<(&'static str, &'static str)>> {
+    Ok(brokers()?
+        .iter()
+        .filter(|broker| broker.script == script)
+        .map(|broker| (broker.region.as_str(), broker.role_arn.as_str()))
+        .collect())
 }
 
 pub(crate) fn broker_for(script: &str, region: &str) -> Result<&'static Broker> {
@@ -878,13 +882,22 @@ impl Broker {
                 && mcp::supported(region),
             "AWS broker not granted"
         );
-        ensure!(
-            role_arn_regex().is_match(role_arn) && role_arn != self.role_arn,
-            "invalid AWS role ARN"
-        );
+        let target = role_arn_regex()
+            .captures(role_arn)
+            .ok_or_else(|| anyhow!("invalid AWS role ARN"))?;
+        ensure!(role_arn != self.role_arn, "invalid AWS role ARN");
         ensure!(
             valid_atelier_external_id(external_id),
             "invalid AWS external ID"
+        );
+        let account = target
+            .get(1)
+            .ok_or_else(|| anyhow!("invalid AWS role ARN"))?
+            .as_str();
+        let external_account = external_id.get(60..).unwrap_or("");
+        ensure!(
+            external_account == account,
+            "AWS external ID account does not match target role"
         );
         Ok(())
     }
@@ -1294,7 +1307,7 @@ mod tests {
         value
     }
 
-    const ACCOUNT: &str = "123456789012";
+    const ACCOUNT: &str = "222222222222";
 
     fn atelier_id(workspace: char) -> String {
         format!("atelier-{}{ACCOUNT}", workspace.to_string().repeat(52))
@@ -1376,6 +1389,58 @@ mod tests {
         relative_token["tokenFile"] = json!("relative/token");
         assert!(parse_brokers(&json!([relative_token]).to_string()).is_err());
         assert!(parse(&json!([customer()]).to_string()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn external_id_account_suffix_must_match_target_role_without_egress() {
+        let broker = parse_brokers(&json!([broker("imds")]).to_string())
+            .unwrap()
+            .remove(0);
+        let target = "arn:aws:iam::222222222222:role/Customer";
+        let mismatch = format!("atelier-{}{}", "a".repeat(52), "123456789012");
+        let calls = Cell::new(0);
+        let send = |_req: reqwest::Request| -> std::future::Ready<Result<HttpReply>> {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(reply(200, session_xml("AssumeRole", "TARGET"))))
+        };
+        for error in [
+            broker
+                .assume_role_with("reports", target, &mismatch, "eu-west-1", &send)
+                .await
+                .unwrap_err()
+                .to_string(),
+            broker
+                .call_with(
+                    "reports",
+                    target,
+                    &mismatch,
+                    "eu-west-1",
+                    "getCallerIdentity",
+                    "",
+                    String::new(),
+                    &send,
+                )
+                .await
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert_eq!(error, "AWS external ID account does not match target role");
+        }
+        let error = broker
+            .mcp(
+                "reports",
+                target,
+                &mismatch,
+                "eu-west-1",
+                r#"{"method":"GET"}"#,
+                String::new(),
+            )
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, "AWS external ID account does not match target role");
+        assert_eq!(calls.get(), 0);
     }
 
     #[tokio::test]
