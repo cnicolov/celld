@@ -6222,11 +6222,19 @@ impl State {
             // A refused eviction waits out another idle period. Retrying it
             // on every sample stops and restarts a cell whose proof cannot
             // complete for as long as that lasts.
+            //
+            // A cell `begin_eviction` would hold for an imminent alarm is not
+            // a candidate either. That refusal records nothing on the cell, so
+            // leaving it in the running made it the same first choice on every
+            // sample until the alarm fired -- and alarm-driven cells re-arm, so
+            // one of them in the emptiest isolate held every other cold cell on
+            // the node resident indefinitely.
             let Some(candidate) = self.shed_candidate_where(|cell| {
                 now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
                     && cell
                         .eviction_refused_mono_ms
                         .is_none_or(|refused| now_mono_ms.saturating_sub(refused) >= idle_ms)
+                    && (self.draining || !self.alarm_is_imminent(cell))
             }) else {
                 return;
             };
