@@ -802,6 +802,10 @@ pub struct State {
     /// compares against this: a completed cut that left the number flat makes
     /// another cut futile.
     shed_cut: Option<ShedCut>,
+    /// The walk down gave up on reaching the resume line. The latch still
+    /// holds and admission stays closed, so until a fresh cut or a release
+    /// clears this, `evict_idle` is the only thing that gives memory back.
+    shed_stopped: bool,
     /// Which ceilings are latched. Held apart from `shed_reason`, which names
     /// only the more serious crossing.
     latches: pressure::Latches,
@@ -897,6 +901,7 @@ impl State {
             now_mono_ms: 0,
             shed_floor: 0,
             shed_cut: None,
+            shed_stopped: false,
             latches: pressure::Latches::default(),
             shedding: false,
             memory_headroom: false,
@@ -6219,7 +6224,13 @@ impl State {
         // `shed_toward_floor` prefers the same cold cells. This is reached
         // from every eviction stop as well as from the sample, so the guard
         // lives here rather than at each caller.
-        if self.shedding {
+        //
+        // A walk down that stopped is the exception. It stops to keep the
+        // working set, and a cell past the idle period is not part of it.
+        // Admission is closed until the latch releases, so holding the cold
+        // cells too leaves a node nothing can free: two staging nodes refused
+        // every cell for four hours over 550 idle ones each (2026-12-26).
+        if self.shedding && !self.shed_stopped {
             return;
         }
         // Fill the permits, exactly as `shed_toward_floor` does. One
@@ -6244,7 +6255,7 @@ impl State {
                     && cell
                         .eviction_refused_mono_ms
                         .is_none_or(|refused| now_mono_ms.saturating_sub(refused) >= idle_ms)
-                    && (self.draining || !self.alarm_is_imminent(cell))
+                    && (self.draining || self.shedding || !self.alarm_is_imminent(cell))
             }) else {
                 return;
             };
@@ -6274,6 +6285,7 @@ impl State {
         if !self.shedding {
             // Relieved. Whatever was queued for capacity may proceed.
             self.shed_cut = None;
+            self.shed_stopped = false;
             self.pump_capacity(effects);
             self.evict_idle(now_mono_ms, effects);
             return;
@@ -6293,19 +6305,26 @@ impl State {
             self.shed_cut = None;
         }
         if let Some(cut) = self.shed_cut {
-            let cut_landed = self.occupied() <= self.shed_floor && self.eviction_permits.is_empty();
+            // Once the walk down has stopped, an eviction in flight is an idle
+            // one and not part of the cut. Waiting for it would read as a cut
+            // still landing and take a fresh one out of the working set.
+            let cut_landed = self.occupied() <= self.shed_floor
+                && (self.shed_stopped || self.eviction_permits.is_empty());
             // A rising sample re-arms the walk down: the projection was built
             // from a measurement that no longer describes the node, so take a
             // fresh baseline. The band absorbs the jitter of a live sample and
             // decides nothing about what a cut must achieve.
             let rose = sample_bytes > cut.bytes.saturating_add(cut.bytes / 100);
             if cut_landed && !rose && !self.shedding_can_reach_resume_line(cut, sample_bytes) {
+                self.shed_stopped = true;
+                self.evict_idle(now_mono_ms, effects);
                 return;
             }
         }
         // How far this resource sample asks the node to come down: a proportion
         // of what was just measured, because the effect of an eviction on the
         // sample is not visible until the next one.
+        self.shed_stopped = false;
         self.shed_floor = pressure::PressureConfig::release_target(load.resident_cells);
         self.shed_cut = Some(ShedCut {
             metric,
