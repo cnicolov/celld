@@ -18,7 +18,9 @@ export class Proof extends DurableObject {
     const url = new URL(request.url);
     if (url.pathname === '/arm')
       await this.ctx.storage.setAlarm(Date.now() + 10 * 60 * 1000);
-    else
+    else if (url.pathname === '/arm-later')
+      await this.ctx.storage.setAlarm(Date.now() + 78 * 24 * 60 * 60 * 1000);
+    else if (url.pathname !== '/read')
       this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS t (v)');
     return Response.json({ alarm: await this.ctx.storage.getAlarm() });
   }
@@ -128,6 +130,21 @@ impl Node {
             .unwrap()
     }
 
+    async fn wait_until_empty(&self, when: &str) {
+        let mut last = Vec::new();
+        for _ in 0..200 {
+            last = self.residents().await;
+            if last.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "an idle cell stayed resident {when}: {last:?}\n{}",
+            fs::read_to_string(&self.log).unwrap()
+        );
+    }
+
     async fn residents(&self) -> Vec<String> {
         let state: Value = self
             .client
@@ -208,4 +225,21 @@ async fn an_imminent_alarm_does_not_hold_other_idle_cells_resident() {
         "idle cells stayed resident behind an imminent alarm ({held}): {last:?}\n{}",
         fs::read_to_string(&node.log).unwrap()
     );
+}
+
+/// A finished workflow keeps one alarm, months out, to expire its evidence.
+/// Any later read restores the cell at a new epoch, whose wake entry is
+/// written after the read has finished. Nothing else ever runs on the cell, so
+/// the core must learn from that write itself that the alarm is covered.
+/// Staging held 100 such cells resident until the next restart (2026-12-26).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_cell_with_a_distant_alarm_is_evicted_when_idle_again() {
+    let node = Node::start().await;
+    let armed = node.touch("/arm-later", "finished").await;
+    assert!(armed["alarm"].is_number(), "alarm was not armed: {armed}");
+    node.wait_until_empty("after it was armed").await;
+
+    let read = node.touch("/read", "finished").await;
+    assert_eq!(read["alarm"], armed["alarm"], "the restore lost the alarm");
+    node.wait_until_empty("after one read restored it").await;
 }
