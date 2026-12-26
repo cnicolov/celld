@@ -46,6 +46,11 @@ futures-util.workspace = true
 lz4_flex.workspace = true
 crc-fast.workspace = true
 ureq = "3.4.0"
+rustls-native-certs = "0.8"
 http = "1"
 percent-encoding = "2"
 tempfile.workspace = true
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { workspace = true, features = ["std", "tls12"] }
