@@ -2401,10 +2401,19 @@ impl Actor {
         let Some(host) = self.host.clone() else {
             return;
         };
+        crate::asyncrt::spawn(self.wake_maintenance(host, cell, alarm)).detach();
+    }
+
+    fn wake_maintenance(
+        &self,
+        host: CellHost,
+        cell: String,
+        alarm: celld_logic::wake::AlarmSnapshot,
+    ) -> impl Future<Output = ()> + Send + 'static {
         let ownership = self.ownership.clone();
         let node = self.state.node().to_string();
         let deadline = std::time::Duration::from_millis(self.operation_deadline_ms);
-        crate::asyncrt::spawn(async move {
+        async move {
             match crate::asyncrt::timeout(
                 deadline,
                 crate::js::maintain_wake_entry(&cell, alarm, &host, &ownership, &node),
@@ -2415,8 +2424,7 @@ impl Actor {
                 Ok(Err(error)) => tracing::warn!(%cell, %error, "wake maintenance deferred"),
                 Err(_) => tracing::warn!(%cell, "wake maintenance timed out; a later scan retries"),
             }
-        })
-        .detach();
+        }
     }
 
     pub async fn from_environment(
@@ -3516,7 +3524,34 @@ impl Actor {
                 });
             }
             Effect::ReconcileWakeEntry { cell, alarm } => {
-                self.schedule_wake_maintenance(cell, alarm);
+                let Some(host) = self
+                    .host
+                    .clone()
+                    .filter(|_| alarm.at_ms().is_some() && alarm.source().is_some())
+                else {
+                    // Nothing armed to cover, only an old entry to retire.
+                    self.schedule_wake_maintenance(cell, alarm);
+                    return;
+                };
+                let maintenance = self.wake_maintenance(host.clone(), cell.clone(), alarm);
+                out.spawn_detached(async move {
+                    maintenance.await;
+                    // The core saw this alarm before its entry was written, so
+                    // it holds the alarm uncovered and refuses to evict the
+                    // cell. Only another activity would correct that, and a
+                    // finished cell never has one. Report the same alarm
+                    // again: the core drops it if a newer one replaced it.
+                    let covered = host
+                        .alarm_observation(&cell)
+                        .is_some_and(|(now, covered)| covered && now.same_installation(alarm));
+                    CompletedEffect::plain(Event::AlarmObserved {
+                        cell,
+                        alarm,
+                        covered,
+                        now_ms: now_ms(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    })
+                });
             }
             Effect::ReleaseOwner { op, cell, epoch } => {
                 if self.handoff_timings.contains_key(&cell) {
