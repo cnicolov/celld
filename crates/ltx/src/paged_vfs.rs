@@ -167,7 +167,11 @@ unsafe fn x_read_inner(
                 // reads. The page is in the local file by then; read it there
                 // instead of failing the query.
                 Err(_) if state.hydrated.lock().unwrap().contains(&pgno) => continue,
-                Err(_) => return ffi::SQLITE_IOERR_READ,
+                // SQLite reports only "disk I/O error"; name the cause here.
+                Err(error) => {
+                    tracing::error!(event = "paged_fault_failed", pgno, %error);
+                    return ffi::SQLITE_IOERR_READ;
+                }
             };
             let mut hydrated = state.hydrated.lock().unwrap();
             if hydrated.contains(&pgno) {
@@ -181,6 +185,11 @@ unsafe fn x_read_inner(
             // the read instead.
             if run.is_empty() {
                 if pgno <= reader.commit() && pgno != lock_pgno(ps as u32) {
+                    tracing::error!(
+                        event = "paged_fault_failed",
+                        pgno,
+                        error = "the restore plan holds no copy of this page"
+                    );
                     return ffi::SQLITE_IOERR_READ;
                 }
                 hydrated.insert(pgno);

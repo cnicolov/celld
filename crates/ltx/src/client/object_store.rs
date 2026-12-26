@@ -670,6 +670,7 @@ impl ObjectStoreClient {
         };
         let tls = ureq::tls::TlsConfig::builder()
             .disable_verification(config.skip_verify)
+            .root_certs(platform_root_certs())
             .build();
         // A fault runs on the caller's thread — for the actor's queries the
         // node's core — so this budget is how long one slow object read can
@@ -1141,6 +1142,33 @@ const KEY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHA
     .remove(b'_')
     .remove(b'~')
     .remove(b'/');
+
+/// The CAs the store's own client trusts: the platform's, or `SSL_CERT_FILE`.
+/// ureq's default is the public web roots alone, so behind a private CA the
+/// store listed and mapped a cell that no fault could then read.
+///
+/// Loaded once per process. A host with no platform store keeps the public
+/// roots.
+fn platform_root_certs() -> ureq::tls::RootCerts {
+    static ROOTS: std::sync::OnceLock<ureq::tls::RootCerts> = std::sync::OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let loaded = rustls_native_certs::load_native_certs();
+            for error in &loaded.errors {
+                tracing::warn!(%error, "paged: a platform root certificate did not load");
+            }
+            if loaded.certs.is_empty() {
+                return ureq::tls::RootCerts::WebPki;
+            }
+            loaded
+                .certs
+                .iter()
+                .map(|cert| ureq::tls::Certificate::from_der(cert).to_owned())
+                .collect::<Vec<_>>()
+                .into()
+        })
+        .clone()
+}
 
 /// One ranged read's budget on the fault path (see the agent below).
 const FAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
